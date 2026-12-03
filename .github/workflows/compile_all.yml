@@ -34,6 +34,7 @@ jobs:
     runs-on: ubuntu-latest
 
     strategy:
+      fail-fast: false
       matrix:
         target:
           - { name: "Hosyond E32R35T", idf_target: "esp32", sdkconfig_file: "configs/sdkconfig.Hosyond_E32R35T_3.5inch_88.9mm", zip_name: "Hosyond_E32R35T.zip" }
