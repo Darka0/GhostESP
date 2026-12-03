@@ -312,6 +312,7 @@ static void nrf24_scan_task(void *arg) {
 
     memset(s_levels, 0, sizeof(s_levels));
     s_next_channel = 0;
+    int emit_accum = 0; /* added: paces the serial spectrum output below */
 
     if (nrf24_hw_start() != ESP_OK) {
         nrf24_set_last_error("hw init failed");
@@ -368,6 +369,25 @@ static void nrf24_scan_task(void *arg) {
         }
 
         nrf24_stream_chunk(s_next_channel, start_ch, (uint8_t)channels_per_tick);
+
+        /* --- added: emit the full 2.4GHz spectrum to the serial console so a
+         * host (our USB/Web-Serial dashboard) can read it without a GhostLink
+         * peer. One line per full channel sweep: NRF_SPEC:<l0>,<l1>,...,<l125>
+         * where each level is 0..100 (per-channel carrier-detect activity). */
+        emit_accum += channels_per_tick;
+        if (emit_accum >= NRF24_CHANNEL_COUNT) {
+            emit_accum = 0;
+            char line[4 * NRF24_CHANNEL_COUNT + 16];
+            int n = snprintf(line, sizeof(line), "NRF_SPEC:");
+            for (int c = 0; c < NRF24_CHANNEL_COUNT && n < (int)sizeof(line) - 5; c++) {
+                n += snprintf(line + n, sizeof(line) - n, "%u%s",
+                              (unsigned)s_levels[c],
+                              (c < NRF24_CHANNEL_COUNT - 1) ? "," : "");
+            }
+            printf("%s\n", line);
+        }
+        /* --- end added --- */
+
         vTaskDelay(pdMS_TO_TICKS(NRF24_TASK_SLEEP_MS));
     }
 
