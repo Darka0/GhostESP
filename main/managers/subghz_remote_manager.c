@@ -158,6 +158,9 @@ static const char *TAG = "SubGHzRemoteMgr";
 static TaskHandle_t s_subghz_task = NULL;
 static volatile bool s_stop_requested = false;
 static volatile bool s_paused = false;
+static TaskHandle_t s_sg_jam_task = NULL;      /* CC1101 jammer task */
+static volatile bool s_sg_jam_stop = false;
+static uint32_t s_sg_jam_freq = 0;
 static volatile bool s_stream_to_peer = false;
 static volatile bool s_waterfall_stream_requested = false;
 
@@ -1445,6 +1448,11 @@ bool subghz_remote_manager_start(bool stream_to_peer) {
         s_radio_mutex = xSemaphoreCreateMutex();
     }
 
+    if (s_sg_jam_task) {
+        subghz_set_last_error("jammer running");
+        return false;
+    }
+
     if (s_subghz_task) {
         subghz_set_last_error("none");
         return true;
@@ -2251,6 +2259,75 @@ const char *subghz_remote_manager_get_active_snapshot_name(void) {
     return s_active_snapshot_name;
 }
 
+/* ===================== CC1101 Sub-GHz JAMMER (PN9 noise storm) =====================
+ * Ported from Bruce (pr3y/Bruce rf_jammer.cpp). Puts the CC1101 into PN9 random TX
+ * (PKTCTRL0 PKT_FORMAT=random) at max PA and holds continuous TX on one frequency,
+ * flooding that sub-GHz channel. Transmit-only DoS; a safety timeout auto-stops it.
+ * Operating a jammer on real spectrum is illegal in most places — bench/shielded use. */
+
+#ifndef SUBGHZ_JAM_SAFETY_MS
+#define SUBGHZ_JAM_SAFETY_MS 60000
+#endif
+
+static void subghz_jam_task(void *arg) {
+    (void)arg;
+    if (subghz_hw_start() != ESP_OK) {
+        subghz_set_last_error("hw init failed");
+        s_sg_jam_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+    cc1101_strobe(CC1101_STROBE_SIDLE);
+    if (s_sg_jam_freq) {
+        uint32_t fw = (uint32_t)((((uint64_t)s_sg_jam_freq) * 65536ULL) / 26000000ULL);
+        cc1101_write_reg(CC1101_REG_FREQ2, (uint8_t)((fw >> 16) & 0xFF));
+        cc1101_write_reg(CC1101_REG_FREQ1, (uint8_t)((fw >> 8) & 0xFF));
+        cc1101_write_reg(CC1101_REG_FREQ0, (uint8_t)(fw & 0xFF));
+        cc1101_strobe(CC1101_STROBE_SCAL);
+    }
+    cc1101_write_reg(CC1101_REG_PKTCTRL0, 0x22); /* PN9 random TX, infinite length */
+    uint8_t pa[1] = {0xC0};                       /* max TX power */
+    cc1101_write_patable(pa, 1);
+    cc1101_strobe(CC1101_STROBE_SFTX);
+    cc1101_strobe(CC1101_STROBE_STX);             /* continuous random carrier */
+
+    uint32_t start_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    while (!s_sg_jam_stop) {
+        if (((uint32_t)(esp_timer_get_time() / 1000) - start_ms) >= SUBGHZ_JAM_SAFETY_MS) break;
+        uint8_t st = 0;
+        if (cc1101_get_state(&st) == ESP_OK && (st & 0x70) != 0x20) {
+            cc1101_strobe(CC1101_STROBE_STX); /* fell out of TX — re-arm */
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    cc1101_strobe(CC1101_STROBE_SIDLE);
+    cc1101_strobe(CC1101_STROBE_SFTX);
+    subghz_hw_stop();
+    s_sg_jam_stop = false;
+    s_sg_jam_task = NULL;
+    vTaskDelete(NULL);
+}
+
+bool subghz_remote_manager_jam_start(uint32_t freq_hz) {
+    if (s_subghz_task || s_sg_jam_task) {
+        subghz_set_last_error("busy (scanner or jammer running)");
+        return false;
+    }
+    s_sg_jam_freq = freq_hz;
+    s_sg_jam_stop = false;
+    BaseType_t ok = xTaskCreate(subghz_jam_task, "subghz_jam", 3072, NULL, 6, &s_sg_jam_task);
+    if (ok != pdPASS) {
+        subghz_set_last_error("task create failed");
+        return false;
+    }
+    subghz_set_last_error("none");
+    return true;
+}
+
+void subghz_remote_manager_jam_stop(void) { s_sg_jam_stop = true; }
+bool subghz_remote_manager_jam_is_running(void) { return s_sg_jam_task != NULL; }
+
 #else
 
 bool subghz_remote_manager_start(bool stream_to_peer) {
@@ -2348,5 +2425,9 @@ int subghz_remote_manager_list_snapshots(char names[][SUBGHZ_SNAPSHOT_NAME_MAX],
 const char *subghz_remote_manager_get_active_snapshot_name(void) {
     return "none";
 }
+
+bool subghz_remote_manager_jam_start(uint32_t freq_hz) { (void)freq_hz; return false; }
+void subghz_remote_manager_jam_stop(void) {}
+bool subghz_remote_manager_jam_is_running(void) { return false; }
 
 #endif
