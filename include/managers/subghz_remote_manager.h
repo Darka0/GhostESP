@@ -50,4 +50,10 @@ bool subghz_remote_manager_load_snapshot(const char *name_or_path);
 int subghz_remote_manager_list_snapshots(char names[][SUBGHZ_SNAPSHOT_NAME_MAX], int max_names);
 const char *subghz_remote_manager_get_active_snapshot_name(void);
 
+/* CC1101 sub-GHz jammer (PN9 noise storm). freq_hz=0 uses the current frequency.
+ * Hardware safety timeout auto-stops it. TX-only — bench/shielded use. */
+bool subghz_remote_manager_jam_start(uint32_t freq_hz);
+void subghz_remote_manager_jam_stop(void);
+bool subghz_remote_manager_jam_is_running(void);
+
 #endif
