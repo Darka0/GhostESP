@@ -10,11 +10,13 @@
 #include "managers/views/nrf24_analyzer_view.h"
 #endif
 #include <string.h>
+#include <stdlib.h>
 
 void handle_nrf24_cmd(int argc, char **argv) {
     if (argc < 2) {
-        glog("Usage: nrf24 <start|stop|pause|resume|status|state|jam|jamstop>\n");
+        glog("Usage: nrf24 <start|stop|pause|resume|status|state|jam|jamstop|mjscan|mjlist|mjstop>\n");
         glog("  jam <wifi|ble|bt|zigbee|usb|rc|video|full> [fhss]  (TX! jams 2.4GHz)\n");
+        glog("  mjscan [sec]  = MouseJack scanner (detect vulnerable HID dongles; no inject)\n");
         return;
     }
 
@@ -88,7 +90,33 @@ void handle_nrf24_cmd(int argc, char **argv) {
         return;
     }
 
+    if (strcmp(sub, "mjscan") == 0) {
+        int sec = (argc >= 3) ? atoi(argv[2]) : 0;
+        if (nrf24_remote_manager_mj_start(sec)) {
+            glog("MouseJack scan started (detection only). Emits MJ_DEV lines.\n");
+        } else {
+            glog("MouseJack scan failed: %s\n", nrf24_remote_manager_get_last_error());
+        }
+        return;
+    }
+
+    if (strcmp(sub, "mjlist") == 0) {
+        nrf24_remote_manager_mj_list();
+        return;
+    }
+
+    if (strcmp(sub, "mjstop") == 0) {
+        nrf24_remote_manager_mj_stop();
+        glog("MouseJack scan stopping\n");
+        return;
+    }
+
     if (strcmp(sub, "stop") == 0) {
+        if (nrf24_remote_manager_mj_is_running()) {
+            nrf24_remote_manager_mj_stop();
+            glog("MouseJack scan stopping\n");
+            return;
+        }
         if (nrf24_remote_manager_jam_is_running()) {
             nrf24_remote_manager_jam_stop();
             glog("NRF24 jammer stopping\n");
@@ -144,6 +172,7 @@ void handle_nrf24_cmd(int argc, char **argv) {
     if (strcmp(sub, "status") == 0) {
         glog("NRF24 running: %s\n", nrf24_remote_manager_is_running() ? "yes" : "no");
         glog("NRF24 jammer: %s\n", nrf24_remote_manager_jam_is_running() ? "yes" : "no");
+        glog("NRF24 mousejack scan: %s\n", nrf24_remote_manager_mj_is_running() ? "yes" : "no");
         glog("NRF24 paused: %s\n", nrf24_remote_manager_is_paused() ? "yes" : "no");
         glog("NRF24 last error: %s\n", nrf24_remote_manager_get_last_error());
         glog("NRF24 cfg: SPI%d MOSI=%d MISO=%d SCK=%d CSN=%d CE=%d\n",
