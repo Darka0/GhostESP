@@ -20,4 +20,11 @@ int nrf24_remote_manager_jam_mode_count(void);
 const char *nrf24_remote_manager_jam_mode_name(int i);
 int nrf24_remote_manager_jam_mode_from_name(const char *name);
 
+/* MouseJack SCANNER (detection only — no injection). Sweeps for vulnerable
+ * Logitech/Microsoft wireless HID dongles; emits "MJ_DEV:<mac>,<type>,<ch>". */
+bool nrf24_remote_manager_mj_start(int duration_sec);
+void nrf24_remote_manager_mj_stop(void);
+bool nrf24_remote_manager_mj_is_running(void);
+void nrf24_remote_manager_mj_list(void);
+
 #endif
