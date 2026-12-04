@@ -583,6 +583,225 @@ int nrf24_remote_manager_jam_mode_from_name(const char *name) {
     return -1;
 }
 
+/* ===================== MouseJack SCANNER (detection only) =====================
+ * Ported from Bruce (pr3y/Bruce nrf_mousejack.cpp) — the SCAN/fingerprint half only.
+ * Promiscuous RX (2-byte pseudo-address, CRC off, 2Mbps), sweeps channels 2..84,
+ * reconstructs Enhanced ShockBurst frames, verifies CRC16-CCITT, and fingerprints
+ * Logitech / Microsoft wireless HID dongles using the known weak/unencrypted
+ * protocol. Reports which devices are present and MouseJack-vulnerable. NO keystroke
+ * injection is implemented here by design — passive audit only. Found devices emit:
+ *   MJ_DEV:<AA:BB:CC:DD:EE>,<Type>,<channel> */
+
+#define NRF_CMD_R_RX_PAYLOAD 0x61
+#define NRF_REG_FIFO_STATUS  0x17
+#define NRF_REG_SETUP_RETR   0x04
+#define NRF_REG_RX_ADDR_P1   0x0B
+#ifndef NRF24_MJ_DWELL_US
+#define NRF24_MJ_DWELL_US 120
+#endif
+#ifndef NRF24_MJ_TRIES
+#define NRF24_MJ_TRIES 2
+#endif
+#define NRF24_MJ_MAX 16
+
+typedef struct { uint8_t addr[5]; uint8_t type; uint8_t ch; bool active; } mj_found_t;
+static mj_found_t s_mj_found[NRF24_MJ_MAX];
+static int s_mj_count = 0;
+static TaskHandle_t s_mj_task = NULL;
+static volatile bool s_mj_stop = false;
+static int s_mj_duration_ms = 0;
+
+static const char *mj_type_str(uint8_t t) {
+    return t == 1 ? "Microsoft" : t == 2 ? "MS-enc" : t == 3 ? "Logitech" : "?";
+}
+
+static bool nrf24_rx_available(void) {
+    uint8_t fifo = 0;
+    if (nrf24_read_reg(NRF_REG_FIFO_STATUS, &fifo) != ESP_OK) return false;
+    return !(fifo & 0x01); /* RX_EMPTY = bit0 */
+}
+
+static esp_err_t nrf24_read_rx_payload(uint8_t *buf, size_t len) {
+    uint8_t tx[1 + 32];
+    uint8_t rx[1 + 32];
+    if (len > 32) len = 32;
+    memset(tx, 0xFF, sizeof(tx));
+    tx[0] = NRF_CMD_R_RX_PAYLOAD;
+    esp_err_t e = nrf24_spi_transfer(tx, rx, 1 + len);
+    if (e == ESP_OK) memcpy(buf, rx + 1, len);
+    return e;
+}
+
+static void nrf24_mj_promisc_setup(void) {
+    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 0);
+    nrf24_write_reg(NRF_REG_EN_AA, 0x00);        /* no auto-ack */
+    nrf24_write_reg(NRF_REG_SETUP_AW, 0x00);     /* 2-byte pseudo-address (promisc hack) */
+    nrf24_write_reg(NRF_REG_SETUP_RETR, 0x00);   /* no retransmit */
+    nrf24_write_reg(NRF_REG_RF_SETUP, 0x0E);     /* 2Mbps, PA max */
+    nrf24_write_reg(NRF_REG_EN_RXADDR, 0x3F);    /* enable all 6 pipes */
+    uint8_t p0[2] = {0x55, 0x55};
+    uint8_t p1[2] = {0xAA, 0xAA};
+    nrf24_write_reg_buf(NRF_REG_RX_ADDR_P0, p0, 2);
+    nrf24_write_reg_buf(NRF_REG_RX_ADDR_P1, p1, 2);
+    nrf24_write_reg(0x0C, 0xA0);
+    nrf24_write_reg(0x0D, 0xAB);
+    nrf24_write_reg(0x0E, 0xAC);
+    nrf24_write_reg(0x0F, 0xAD);
+    for (uint8_t r = 0x11; r <= 0x16; r++) nrf24_write_reg(r, 32); /* RX_PW_P0..P5 = 32 */
+    nrf24_write_reg(NRF_REG_CONFIG, 0x03);       /* PWR_UP, PRIM_RX, CRC off */
+    nrf24_cmd(NRF_CMD_FLUSH_RX);
+    nrf24_cmd(NRF_CMD_FLUSH_TX);
+    nrf24_write_reg(NRF_REG_STATUS, 0x70);
+    ets_delay_us(1500);
+    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 1);
+}
+
+static uint16_t nrf24_mj_crc(uint16_t crc, uint8_t byte, uint8_t bits) {
+    crc ^= ((uint16_t)byte << 8);
+    while (bits--) {
+        if (crc & 0x8000) crc = (crc << 1) ^ 0x1021;
+        else crc <<= 1;
+    }
+    return crc;
+}
+
+static void nrf24_mj_add(const uint8_t *addr, uint8_t ch, uint8_t type) {
+    for (int i = 0; i < s_mj_count; i++) {
+        if (s_mj_found[i].active && memcmp(s_mj_found[i].addr, addr, 5) == 0) {
+            s_mj_found[i].ch = ch;
+            return;
+        }
+    }
+    if (s_mj_count >= NRF24_MJ_MAX) return;
+    int i = s_mj_count++;
+    memcpy(s_mj_found[i].addr, addr, 5);
+    s_mj_found[i].type = type;
+    s_mj_found[i].ch = ch;
+    s_mj_found[i].active = true;
+    printf("MJ_DEV:%02X:%02X:%02X:%02X:%02X,%s,%u\n",
+           addr[0], addr[1], addr[2], addr[3], addr[4], mj_type_str(type), ch);
+}
+
+static void nrf24_mj_fp_payload(const uint8_t *p, uint8_t size, const uint8_t *addr, uint8_t ch) {
+    if (size == 19) {
+        if (p[0] == 0x08 && p[6] == 0x40) { nrf24_mj_add(addr, ch, 1); return; }
+        if (p[0] == 0x0A) { nrf24_mj_add(addr, ch, 2); return; }
+    }
+    if (p[0] == 0x00) {
+        bool lg = false;
+        if (size == 10 && (p[1] == 0xC2 || p[1] == 0x4F)) lg = true;
+        if (size == 22 && p[1] == 0xD3) lg = true;
+        if (size == 5 && p[1] == 0x40) lg = true;
+        if (lg) { nrf24_mj_add(addr, ch, 3); return; }
+    }
+}
+
+static void nrf24_mj_fingerprint(const uint8_t *rawBuf, uint8_t size, uint8_t ch) {
+    if (size < 10) return;
+    uint8_t buf[37];
+    if (size > 37) size = 37;
+    for (int offset = 0; offset < 2; offset++) {
+        memcpy(buf, rawBuf, size);
+        if (offset == 1) {
+            for (int x = size - 1; x >= 0; x--) {
+                if (x > 0) buf[x] = (buf[x - 1] << 7) | (buf[x] >> 1);
+                else buf[x] = buf[x] >> 1;
+            }
+        }
+        uint8_t plen = buf[5] >> 2;
+        if (plen == 0 || plen > (size - 9)) continue;
+        uint16_t crcGiven = ((uint16_t)buf[6 + plen] << 9) | ((uint16_t)buf[7 + plen] << 1);
+        crcGiven = (crcGiven << 8) | (crcGiven >> 8);
+        if (buf[8 + plen] & 0x80) crcGiven |= 0x0100;
+        uint16_t crcCalc = 0xFFFF;
+        for (int x = 0; x < 6 + plen; x++) crcCalc = nrf24_mj_crc(crcCalc, buf[x], 8);
+        crcCalc = nrf24_mj_crc(crcCalc, buf[6 + plen] & 0x80, 1);
+        crcCalc = (crcCalc << 8) | (crcCalc >> 8);
+        if (crcCalc != crcGiven) continue;
+        uint8_t addr[5];
+        memcpy(addr, buf, 5);
+        uint8_t pay[32];
+        for (int x = 0; x < plen; x++) pay[x] = ((buf[6 + x] << 1) & 0xFF) | (buf[7 + x] >> 7);
+        nrf24_mj_fp_payload(pay, plen, addr, ch);
+        return;
+    }
+}
+
+static void nrf24_mj_task(void *arg) {
+    (void)arg;
+    s_mj_count = 0;
+    memset(s_mj_found, 0, sizeof(s_mj_found));
+
+    if (nrf24_hw_start() != ESP_OK) {
+        nrf24_set_last_error("hw init failed");
+        s_mj_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+    nrf24_mj_promisc_setup();
+
+    uint32_t start_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    printf("MJ_SCAN:start\n");
+
+    while (!s_mj_stop) {
+        if (s_mj_duration_ms > 0 &&
+            ((uint32_t)(esp_timer_get_time() / 1000) - start_ms) >= (uint32_t)s_mj_duration_ms) {
+            break;
+        }
+        for (uint8_t ch = 2; ch <= 84 && !s_mj_stop; ch++) {
+            nrf24_set_channel(ch);
+            for (int tries = 0; tries < NRF24_MJ_TRIES; tries++) {
+                ets_delay_us(NRF24_MJ_DWELL_US);
+                if (nrf24_rx_available()) {
+                    uint8_t rxBuf[32];
+                    if (nrf24_read_rx_payload(rxBuf, 32) == ESP_OK) {
+                        nrf24_mj_fingerprint(rxBuf, 32, ch);
+                    }
+                }
+            }
+            vTaskDelay(1);
+        }
+    }
+
+    printf("MJ_SCAN:done %d device(s)\n", s_mj_count);
+    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 0);
+    nrf24_hw_stop();
+    s_mj_stop = false;
+    s_mj_task = NULL;
+    vTaskDelete(NULL);
+}
+
+bool nrf24_remote_manager_mj_start(int duration_sec) {
+    if (s_mj_task || s_nrf24_task || s_jam_task) {
+        nrf24_set_last_error("busy (nRF already in use)");
+        return false;
+    }
+    if (!nrf24_validate_pin_config()) return false;
+    s_mj_duration_ms = (duration_sec > 0) ? duration_sec * 1000 : 0;
+    s_mj_stop = false;
+    BaseType_t ok = xTaskCreate(nrf24_mj_task, "nrf24_mj", 4096, NULL, 5, &s_mj_task);
+    if (ok != pdPASS) {
+        nrf24_set_last_error("task create failed");
+        return false;
+    }
+    nrf24_set_last_error("none");
+    return true;
+}
+
+void nrf24_remote_manager_mj_stop(void) { s_mj_stop = true; }
+bool nrf24_remote_manager_mj_is_running(void) { return s_mj_task != NULL; }
+
+void nrf24_remote_manager_mj_list(void) {
+    printf("MJ_LIST:%d\n", s_mj_count);
+    for (int i = 0; i < s_mj_count; i++) {
+        if (!s_mj_found[i].active) continue;
+        printf("MJ_DEV:%02X:%02X:%02X:%02X:%02X,%s,%u\n",
+               s_mj_found[i].addr[0], s_mj_found[i].addr[1], s_mj_found[i].addr[2],
+               s_mj_found[i].addr[3], s_mj_found[i].addr[4],
+               mj_type_str(s_mj_found[i].type), s_mj_found[i].ch);
+    }
+}
+
 #else
 
 bool nrf24_remote_manager_start(bool stream_to_peer) {
@@ -602,5 +821,10 @@ bool nrf24_remote_manager_jam_is_running(void) { return false; }
 int nrf24_remote_manager_jam_mode_count(void) { return 0; }
 const char *nrf24_remote_manager_jam_mode_name(int i) { (void)i; return "?"; }
 int nrf24_remote_manager_jam_mode_from_name(const char *name) { (void)name; return -1; }
+
+bool nrf24_remote_manager_mj_start(int duration_sec) { (void)duration_sec; return false; }
+void nrf24_remote_manager_mj_stop(void) {}
+bool nrf24_remote_manager_mj_is_running(void) { return false; }
+void nrf24_remote_manager_mj_list(void) {}
 
 #endif
