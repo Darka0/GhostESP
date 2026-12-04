@@ -7,6 +7,8 @@
 #include "managers/status_display_manager.h"
 #include "managers/subghz_remote_manager.h"
 #include "sdkconfig.h"
+#include <stdlib.h>
+#include <string.h>
 
 #ifdef CONFIG_HAS_MIC
 #include "managers/microphone/mic_driver.h"
@@ -18,7 +20,8 @@
 
 void handle_subghz_cmd(int argc, char **argv) {
     if (argc < 2) {
-        glog("Usage: subghz <start|waterfall_start|stop|waterfall_stop|pause|resume|status|capture|capture_on|capture_off|capture_begin|cycle_freq|save|load|list|replay|state>\n");
+        glog("Usage: subghz <start|waterfall_start|stop|waterfall_stop|pause|resume|status|capture|capture_on|capture_off|capture_begin|cycle_freq|save|load|list|replay|state|jam|jamstop>\n");
+        glog("  jam [freq_hz]  = CC1101 noise jammer (TX! jams sub-GHz; freq omitted = current)\n");
         return;
     }
 
@@ -72,7 +75,30 @@ void handle_subghz_cmd(int argc, char **argv) {
         return;
     }
 
+    if (strcmp(sub, "jam") == 0) {
+        uint32_t freq = (argc >= 3) ? (uint32_t)strtoul(argv[2], NULL, 10) : 0;
+        if (subghz_remote_manager_jam_start(freq)) {
+            glog("SubGHz JAMMER started (CC1101 PN9 noise storm)%s%lu\n",
+                 freq ? " @ " : " @ current freq", (unsigned long)freq);
+            glog("WARNING: TX active, jams this sub-GHz channel. Auto-stops after safety timeout. 'subghz jamstop' to stop.\n");
+        } else {
+            glog("SubGHz jam failed: %s\n", subghz_remote_manager_get_last_error());
+        }
+        return;
+    }
+
+    if (strcmp(sub, "jamstop") == 0) {
+        subghz_remote_manager_jam_stop();
+        glog("SubGHz jammer stopping\n");
+        return;
+    }
+
     if (strcmp(sub, "stop") == 0 || strcmp(sub, "waterfall_stop") == 0) {
+        if (subghz_remote_manager_jam_is_running()) {
+            subghz_remote_manager_jam_stop();
+            glog("SubGHz jammer stopping\n");
+            return;
+        }
         if (!subghz_remote_manager_is_running()) {
 #ifdef CONFIG_HAS_MIC
             mic_resume();
@@ -125,6 +151,7 @@ void handle_subghz_cmd(int argc, char **argv) {
 
     if (strcmp(sub, "status") == 0) {
         glog("SubGHz running: %s\n", subghz_remote_manager_is_running() ? "yes" : "no");
+        glog("SubGHz jammer: %s\n", subghz_remote_manager_jam_is_running() ? "yes" : "no");
         glog("SubGHz paused: %s\n", subghz_remote_manager_is_paused() ? "yes" : "no");
         glog("SubGHz last error: %s\n", subghz_remote_manager_get_last_error());
         glog("SubGHz active snapshot: %s\n", subghz_remote_manager_get_active_snapshot_name());
