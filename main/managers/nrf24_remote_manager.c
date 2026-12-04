@@ -14,6 +14,8 @@
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
 #include "rom/ets_sys.h"
+#include "esp_random.h"
+#include "esp_timer.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -451,6 +453,136 @@ const char *nrf24_remote_manager_get_last_error(void) {
     return s_last_error;
 }
 
+/* ===================== nRF24 JAMMER (const-carrier + channel hop) =====================
+ * Ported from Bruce (pr3y/Bruce nrf_jammer.cpp; credits @smoochiee Ble-jammer).
+ * Puts the nRF24 into continuous unmodulated carrier TX at max PA and rapidly hops
+ * across a target channel set, flooding that slice of 2.4GHz (DoS). Transmit-only.
+ * A hardware safety timeout auto-stops it. Operating a jammer on real spectrum is
+ * illegal in most jurisdictions — intended for bench / shielded testing only. */
+
+typedef struct { const char *name; const uint8_t *ch; uint8_t count; } nrf24_jam_target_t;
+
+static const uint8_t JAM_WIFI[]   = {2,7,12,17,22,27,32,37,42,47,52,57,62,67,72,77};
+static const uint8_t JAM_BLE[]    = {2,3,4,25,26,27,37,38,39,79,80,81};
+static const uint8_t JAM_BT[]     = {2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,
+                                     42,44,46,48,50,52,54,56,58,60,62,64,66,68,70,72,74,76,78,80};
+static const uint8_t JAM_ZIGBEE[] = {4,5,6,9,10,11,14,15,16,19,20,21,24,25,26,29,30,31,34,35,36,
+                                     39,40,41,44,45,46,49,50,51,54,55,56,59,60,61,64,65,66,69,70,71,
+                                     74,75,76,79,80,81};
+static const uint8_t JAM_USB[]    = {32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,66,68,70};
+static const uint8_t JAM_RC[]     = {1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39};
+static const uint8_t JAM_VIDEO[]  = {60,62,64,66,68,70,72,74,76,78,80,82,84,86,88,90,92,94,96,98,
+                                     100,102,104,106,108,110,112,114,116,118,120,122,124};
+static uint8_t JAM_FULL[125];
+
+static const nrf24_jam_target_t JAM_TARGETS[] = {
+    {"wifi",   JAM_WIFI,   sizeof(JAM_WIFI)},
+    {"ble",    JAM_BLE,    sizeof(JAM_BLE)},
+    {"bt",     JAM_BT,     sizeof(JAM_BT)},
+    {"zigbee", JAM_ZIGBEE, sizeof(JAM_ZIGBEE)},
+    {"usb",    JAM_USB,    sizeof(JAM_USB)},
+    {"rc",     JAM_RC,     sizeof(JAM_RC)},
+    {"video",  JAM_VIDEO,  sizeof(JAM_VIDEO)},
+    {"full",   JAM_FULL,   sizeof(JAM_FULL)},
+};
+#define JAM_TARGET_COUNT (sizeof(JAM_TARGETS) / sizeof(JAM_TARGETS[0]))
+
+#ifndef NRF24_JAM_SAFETY_MS
+#define NRF24_JAM_SAFETY_MS 60000
+#endif
+#ifndef NRF24_JAM_DWELL_US
+#define NRF24_JAM_DWELL_US 120
+#endif
+
+static TaskHandle_t s_jam_task = NULL;
+static volatile bool s_jam_stop = false;
+static int s_jam_mode = 0;
+static bool s_jam_fhss = false;
+
+static void nrf24_jam_arm(void) {
+    /* constant-carrier TX, max power, 2Mbps (widest occupied bandwidth) */
+    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 0);
+    nrf24_write_reg(NRF_REG_EN_AA, 0x00);
+    nrf24_write_reg(NRF_REG_CONFIG, 0x02);   /* PWR_UP, PRIM_TX, CRC off */
+    nrf24_write_reg(NRF_REG_RF_SETUP, 0x9E); /* CONT_WAVE|PLL_LOCK|RF_DR_HIGH|PA_MAX */
+    nrf24_cmd(NRF_CMD_FLUSH_TX);
+    ets_delay_us(300);
+    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 1); /* carrier ON */
+}
+
+static void nrf24_jam_task(void *arg) {
+    (void)arg;
+    for (int i = 0; i < (int)sizeof(JAM_FULL); i++) JAM_FULL[i] = (uint8_t)i;
+
+    if (nrf24_hw_start() != ESP_OK) {
+        nrf24_set_last_error("hw init failed");
+        s_jam_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+    nrf24_jam_arm();
+
+    const nrf24_jam_target_t *t = &JAM_TARGETS[s_jam_mode];
+    uint32_t start_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    int idx = 0;
+
+    while (!s_jam_stop) {
+        if (((uint32_t)(esp_timer_get_time() / 1000) - start_ms) >= NRF24_JAM_SAFETY_MS) {
+            break; /* hardware safety auto-stop */
+        }
+        uint8_t ch = s_jam_fhss ? t->ch[esp_random() % t->count] : t->ch[idx];
+        idx = (idx + 1) % t->count;
+        nrf24_set_channel(ch);
+        ets_delay_us(NRF24_JAM_DWELL_US);
+    }
+
+    /* restore RX/analyzer-friendly state and release the radio */
+    gpio_set_level((gpio_num_t)CONFIG_NRF24_CE_PIN, 0);
+    nrf24_write_reg(NRF_REG_RF_SETUP, 0x07);
+    nrf24_write_reg(NRF_REG_CONFIG, 0x03);
+    nrf24_hw_stop();
+
+    s_jam_stop = false;
+    s_jam_task = NULL;
+    vTaskDelete(NULL);
+}
+
+bool nrf24_remote_manager_jam_start(int mode, bool fhss) {
+    if (s_jam_task || s_nrf24_task) {
+        nrf24_set_last_error("busy (analyzer or jammer already running)");
+        return false;
+    }
+    if (!nrf24_validate_pin_config()) return false;
+    if (mode < 0 || mode >= (int)JAM_TARGET_COUNT) mode = 0;
+    s_jam_mode = mode;
+    s_jam_fhss = fhss;
+    s_jam_stop = false;
+    BaseType_t ok = xTaskCreate(nrf24_jam_task, "nrf24_jam", 3072, NULL, 6, &s_jam_task);
+    if (ok != pdPASS) {
+        nrf24_set_last_error("task create failed");
+        return false;
+    }
+    nrf24_set_last_error("none");
+    return true;
+}
+
+void nrf24_remote_manager_jam_stop(void) { s_jam_stop = true; }
+bool nrf24_remote_manager_jam_is_running(void) { return s_jam_task != NULL; }
+int nrf24_remote_manager_jam_mode_count(void) { return (int)JAM_TARGET_COUNT; }
+
+const char *nrf24_remote_manager_jam_mode_name(int i) {
+    if (i < 0 || i >= (int)JAM_TARGET_COUNT) return "?";
+    return JAM_TARGETS[i].name;
+}
+
+int nrf24_remote_manager_jam_mode_from_name(const char *name) {
+    if (!name) return -1;
+    for (int i = 0; i < (int)JAM_TARGET_COUNT; i++) {
+        if (strcmp(name, JAM_TARGETS[i].name) == 0) return i;
+    }
+    return -1;
+}
+
 #else
 
 bool nrf24_remote_manager_start(bool stream_to_peer) {
@@ -463,5 +595,12 @@ void nrf24_remote_manager_set_paused(bool paused) { (void)paused; }
 bool nrf24_remote_manager_is_running(void) { return false; }
 bool nrf24_remote_manager_is_paused(void) { return false; }
 const char *nrf24_remote_manager_get_last_error(void) { return "built without CONFIG_HAS_NRF24"; }
+
+bool nrf24_remote_manager_jam_start(int mode, bool fhss) { (void)mode; (void)fhss; return false; }
+void nrf24_remote_manager_jam_stop(void) {}
+bool nrf24_remote_manager_jam_is_running(void) { return false; }
+int nrf24_remote_manager_jam_mode_count(void) { return 0; }
+const char *nrf24_remote_manager_jam_mode_name(int i) { (void)i; return "?"; }
+int nrf24_remote_manager_jam_mode_from_name(const char *name) { (void)name; return -1; }
 
 #endif
